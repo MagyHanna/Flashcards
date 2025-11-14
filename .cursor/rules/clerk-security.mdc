@@ -1,0 +1,931 @@
+---
+alwaysApply: true
+---
+# Clerk Authentication & Data Security Rules
+
+## 🔒 CRITICAL SECURITY PRINCIPLE
+
+**USERS MUST ONLY ACCESS THEIR OWN DATA. EVERY DATABASE QUERY MUST VERIFY USER OWNERSHIP.**
+
+This is a multi-tenant application where data isolation is paramount. Never allow users to access, modify, or delete data that doesn't belong to them.
+
+---
+
+## Authentication with Clerk
+
+### Required Setup
+
+This project uses **Clerk** for authentication. Authentication is handled by `@clerk/nextjs/server`.
+
+### Middleware Protection
+
+All routes are protected by Clerk middleware in `middleware.ts`:
+
+```typescript
+import { clerkMiddleware } from "@clerk/nextjs/server";
+
+export default clerkMiddleware();
+```
+
+### Getting the Current User
+
+**In Server Components:**
+
+```typescript
+import { auth, currentUser } from "@clerk/nextjs/server";
+
+// Get userId only (recommended for database queries)
+const { userId } = await auth();
+
+// Get full user object (when you need user details)
+const user = await currentUser();
+```
+
+**In Server Actions:**
+
+```typescript
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+
+export async function myServerAction() {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Now safe to use userId for database queries
+}
+```
+
+**In API Routes:**
+
+```typescript
+import { auth } from "@clerk/nextjs/server";
+import { NextResponse } from "next/server";
+
+export async function GET(request: Request) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  
+  // Handle authenticated request
+}
+```
+
+**In Client Components:**
+
+```typescript
+"use client";
+
+import { useUser } from "@clerk/nextjs";
+
+export function MyComponent() {
+  const { user, isLoaded, isSignedIn } = useUser();
+  
+  if (!isLoaded) return <div>Loading...</div>;
+  if (!isSignedIn) return <div>Please sign in</div>;
+  
+  return <div>Hello {user.firstName}</div>;
+}
+```
+
+### Clerk UI Components
+
+```typescript
+import {
+  SignInButton,
+  SignUpButton,
+  SignedIn,
+  SignedOut,
+  UserButton,
+} from "@clerk/nextjs";
+
+// Show sign in/up buttons when signed out
+<SignedOut>
+  <SignInButton mode="modal">
+    <Button>Sign In</Button>
+  </SignInButton>
+  <SignUpButton mode="modal">
+    <Button>Sign Up</Button>
+  </SignUpButton>
+</SignedOut>
+
+// Show user button when signed in
+<SignedIn>
+  <UserButton afterSignOutUrl="/" />
+</SignedIn>
+```
+
+---
+
+## Security Best Practices
+
+### The Golden Rule: Always Verify Ownership
+
+**Every database operation that accesses user-specific data MUST verify the user owns that data.**
+
+### ✅ CORRECT: Authentication-First Pattern
+
+```typescript
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+
+export async function getUserDecks() {
+  // Step 1: ALWAYS authenticate first
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Step 2: Query with userId filter
+  const decks = await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId)); // CRITICAL: Filter by userId
+  
+  return decks;
+}
+```
+
+### ❌ FORBIDDEN: Insecure Patterns
+
+```typescript
+// ❌ WRONG: No authentication check
+export async function getDecks() {
+  // Missing auth check - SECURITY VULNERABILITY!
+  const decks = await db.select().from(decksTable);
+  return decks; // Returns ALL users' decks!
+}
+
+// ❌ WRONG: Optional authentication
+export async function getDeck(deckId: number) {
+  const { userId } = await auth();
+  // userId might be null, but we continue anyway - WRONG!
+  const deck = await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.id, deckId)); // No userId check!
+  return deck;
+}
+
+// ❌ WRONG: Trusting client-provided userId
+export async function deleteUserDeck(clientUserId: string, deckId: number) {
+  // clientUserId from client is untrusted - SECURITY VULNERABILITY!
+  await db
+    .delete(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, clientUserId) // Attacker can pass any userId!
+      )
+    );
+}
+```
+
+---
+
+## Deck Operations Security
+
+### Schema: decksTable
+
+```typescript
+{
+  id: integer (primary key)
+  userId: varchar(255) // Clerk user ID - CRITICAL for security
+  name: varchar(255)
+  description: text
+  createdAt: timestamp
+  updatedAt: timestamp
+}
+```
+
+### ✅ CORRECT: Read Operations
+
+```typescript
+// Get all decks for the authenticated user
+export async function getUserDecks() {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  return await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId)) // Filter by userId
+    .orderBy(desc(decksTable.updatedAt));
+}
+
+// Get a single deck with ownership verification
+export async function getDeck(deckId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const [deck] = await db
+    .select()
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify ownership
+      )
+    )
+    .limit(1);
+  
+  if (!deck) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  return deck;
+}
+```
+
+### ✅ CORRECT: Create Operations
+
+```typescript
+export async function createDeck(name: string, description?: string) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const [deck] = await db
+    .insert(decksTable)
+    .values({
+      userId, // Use authenticated userId
+      name: name.trim(),
+      description: description?.trim() || null,
+    })
+    .returning();
+  
+  return deck;
+}
+```
+
+### ✅ CORRECT: Update Operations
+
+```typescript
+export async function updateDeck(
+  deckId: number,
+  name: string,
+  description?: string
+) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const [updated] = await db
+    .update(decksTable)
+    .set({
+      name: name.trim(),
+      description: description?.trim() || null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify ownership
+      )
+    )
+    .returning();
+  
+  if (!updated) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  return updated;
+}
+```
+
+### ✅ CORRECT: Delete Operations
+
+```typescript
+export async function deleteDeck(deckId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  await db
+    .delete(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify ownership
+      )
+    );
+  // Cards cascade delete automatically
+}
+```
+
+---
+
+## Card Operations Security
+
+### Schema: cardsTable
+
+```typescript
+{
+  id: integer (primary key)
+  deckId: integer (foreign key to decksTable)
+  front: text
+  back: text
+  createdAt: timestamp
+  updatedAt: timestamp
+}
+```
+
+### ⚠️ CRITICAL: Cards Don't Have userId
+
+**Cards don't have a direct `userId` field. You MUST verify the user owns the deck before performing ANY card operations.**
+
+### ✅ CORRECT: Card Create Operation
+
+```typescript
+export async function addCard(
+  deckId: number,
+  front: string,
+  back: string
+) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Step 1: VERIFY USER OWNS THE DECK
+  const [deck] = await db
+    .select()
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId)
+      )
+    )
+    .limit(1);
+  
+  if (!deck) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  // Step 2: Now safe to create card
+  const [card] = await db
+    .insert(cardsTable)
+    .values({
+      deckId,
+      front: front.trim(),
+      back: back.trim(),
+    })
+    .returning();
+  
+  return card;
+}
+```
+
+### ✅ CORRECT: Card Read Operation
+
+```typescript
+export async function getCards(deckId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Verify deck ownership via JOIN
+  const result = await db
+    .select({
+      card: cardsTable,
+    })
+    .from(cardsTable)
+    .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
+    .where(
+      and(
+        eq(cardsTable.deckId, deckId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify deck ownership
+      )
+    );
+  
+  return result.map((row) => row.card);
+}
+
+export async function getCard(cardId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Verify deck ownership via JOIN
+  const [result] = await db
+    .select({
+      card: cardsTable,
+    })
+    .from(cardsTable)
+    .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
+    .where(
+      and(
+        eq(cardsTable.id, cardId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify deck ownership
+      )
+    )
+    .limit(1);
+  
+  if (!result) {
+    throw new Error("Card not found or access denied");
+  }
+  
+  return result.card;
+}
+```
+
+### ✅ CORRECT: Card Update Operation
+
+```typescript
+export async function updateCard(
+  cardId: number,
+  front: string,
+  back: string
+) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Step 1: VERIFY USER OWNS THE DECK via JOIN
+  const [result] = await db
+    .select({
+      cardId: cardsTable.id,
+      deckId: decksTable.id,
+    })
+    .from(cardsTable)
+    .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
+    .where(
+      and(
+        eq(cardsTable.id, cardId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify deck ownership
+      )
+    )
+    .limit(1);
+  
+  if (!result) {
+    throw new Error("Card not found or access denied");
+  }
+  
+  // Step 2: Now safe to update card
+  const [updated] = await db
+    .update(cardsTable)
+    .set({
+      front: front.trim(),
+      back: back.trim(),
+      updatedAt: new Date(),
+    })
+    .where(eq(cardsTable.id, cardId))
+    .returning();
+  
+  return updated;
+}
+```
+
+### ✅ CORRECT: Card Delete Operation
+
+```typescript
+export async function deleteCard(cardId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Step 1: VERIFY USER OWNS THE DECK via JOIN
+  const [result] = await db
+    .select({ cardId: cardsTable.id })
+    .from(cardsTable)
+    .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
+    .where(
+      and(
+        eq(cardsTable.id, cardId),
+        eq(decksTable.userId, userId) // CRITICAL: Verify deck ownership
+      )
+    )
+    .limit(1);
+  
+  if (!result) {
+    throw new Error("Card not found or access denied");
+  }
+  
+  // Step 2: Now safe to delete card
+  await db.delete(cardsTable).where(eq(cardsTable.id, cardId));
+}
+```
+
+### ❌ FORBIDDEN: Insecure Card Operations
+
+```typescript
+// ❌ WRONG: No deck ownership verification
+export async function updateCardInsecure(
+  cardId: number,
+  front: string,
+  back: string
+) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // SECURITY VULNERABILITY: No verification that user owns the deck!
+  await db
+    .update(cardsTable)
+    .set({ front, back, updatedAt: new Date() })
+    .where(eq(cardsTable.id, cardId));
+}
+
+// ❌ WRONG: Trusting deckId from client
+export async function addCardInsecure(
+  deckId: number, // Client could pass ANY deckId
+  front: string,
+  back: string
+) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // SECURITY VULNERABILITY: Not verifying user owns this deck!
+  await db
+    .insert(cardsTable)
+    .values({ deckId, front, back });
+}
+
+// ❌ WRONG: Checking card exists but not deck ownership
+export async function deleteCardInsecure(cardId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // SECURITY VULNERABILITY: User could delete cards from any deck!
+  const [card] = await db
+    .select()
+    .from(cardsTable)
+    .where(eq(cardsTable.id, cardId))
+    .limit(1);
+  
+  if (!card) {
+    throw new Error("Card not found");
+  }
+  
+  // No deck ownership check - WRONG!
+  await db.delete(cardsTable).where(eq(cardsTable.id, cardId));
+}
+```
+
+---
+
+## Transaction Pattern for Multi-Step Operations
+
+When creating/updating multiple related records, use transactions to ensure atomicity:
+
+```typescript
+export async function createDeckWithCards(
+  name: string,
+  cards: Array<{ front: string; back: string }>
+) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const result = await db.transaction(async (tx) => {
+    // Step 1: Create deck
+    const [deck] = await tx
+      .insert(decksTable)
+      .values({
+        userId,
+        name: name.trim(),
+      })
+      .returning();
+    
+    // Step 2: Create cards for the new deck
+    if (cards.length > 0) {
+      const createdCards = await tx
+        .insert(cardsTable)
+        .values(
+          cards.map((card) => ({
+            deckId: deck.id,
+            front: card.front.trim(),
+            back: card.back.trim(),
+          }))
+        )
+        .returning();
+      
+      return { deck, cards: createdCards };
+    }
+    
+    return { deck, cards: [] };
+  });
+  
+  return result;
+}
+```
+
+---
+
+## Server Actions Template
+
+```typescript
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable, cardsTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+
+export async function serverActionTemplate() {
+  // STEP 1: ALWAYS AUTHENTICATE FIRST
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // STEP 2: VALIDATE INPUT
+  // Add validation logic here
+  
+  // STEP 3: PERFORM DATABASE OPERATIONS
+  // Always include userId in WHERE clauses for user-specific data
+  // For card operations, verify deck ownership first
+  
+  // STEP 4: REVALIDATE AFFECTED PATHS
+  revalidatePath("/affected-path");
+  
+  // STEP 5: RETURN RESULT
+  return result;
+}
+```
+
+---
+
+## API Routes Template
+
+```typescript
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable, cardsTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { NextResponse } from "next/server";
+
+export async function GET(request: Request) {
+  // STEP 1: AUTHENTICATE
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401 }
+    );
+  }
+  
+  // STEP 2: PERFORM DATABASE OPERATIONS
+  // Always filter by userId for user-specific data
+  
+  // STEP 3: RETURN RESPONSE
+  return NextResponse.json({ data });
+}
+
+export async function POST(request: Request) {
+  // STEP 1: AUTHENTICATE
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401 }
+    );
+  }
+  
+  // STEP 2: PARSE AND VALIDATE REQUEST BODY
+  try {
+    const body = await request.json();
+    // Validate body
+  } catch (error) {
+    return NextResponse.json(
+      { error: "Invalid request body" },
+      { status: 400 }
+    );
+  }
+  
+  // STEP 3: PERFORM DATABASE OPERATIONS
+  // Include userId in INSERT statements
+  
+  // STEP 4: RETURN RESPONSE
+  return NextResponse.json({ data }, { status: 201 });
+}
+```
+
+---
+
+## Common Security Vulnerabilities to Avoid
+
+### 1. Missing Authentication Check
+
+```typescript
+// ❌ WRONG
+export async function getDecks() {
+  return await db.select().from(decksTable);
+}
+
+// ✅ CORRECT
+export async function getDecks() {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  return await db.select().from(decksTable).where(eq(decksTable.userId, userId));
+}
+```
+
+### 2. Missing Ownership Verification
+
+```typescript
+// ❌ WRONG
+export async function deleteDeck(deckId: number) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  await db.delete(decksTable).where(eq(decksTable.id, deckId));
+}
+
+// ✅ CORRECT
+export async function deleteDeck(deckId: number) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  await db.delete(decksTable).where(
+    and(
+      eq(decksTable.id, deckId),
+      eq(decksTable.userId, userId) // Verify ownership
+    )
+  );
+}
+```
+
+### 3. Trusting Client-Provided User IDs
+
+```typescript
+// ❌ WRONG
+export async function updateProfile(clientUserId: string, name: string) {
+  // Client could pass any userId!
+  await db.update(usersTable)
+    .set({ name })
+    .where(eq(usersTable.id, clientUserId));
+}
+
+// ✅ CORRECT
+export async function updateProfile(name: string) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  // Use authenticated userId from Clerk
+  await db.update(usersTable)
+    .set({ name })
+    .where(eq(usersTable.id, userId));
+}
+```
+
+### 4. Missing Deck Ownership Check for Card Operations
+
+```typescript
+// ❌ WRONG
+export async function deleteCard(cardId: number) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  // No verification that user owns the deck!
+  await db.delete(cardsTable).where(eq(cardsTable.id, cardId));
+}
+
+// ✅ CORRECT
+export async function deleteCard(cardId: number) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // Verify user owns the deck via JOIN
+  const [result] = await db
+    .select({ cardId: cardsTable.id })
+    .from(cardsTable)
+    .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
+    .where(
+      and(
+        eq(cardsTable.id, cardId),
+        eq(decksTable.userId, userId)
+      )
+    )
+    .limit(1);
+  
+  if (!result) throw new Error("Card not found or access denied");
+  
+  await db.delete(cardsTable).where(eq(cardsTable.id, cardId));
+}
+```
+
+---
+
+## Summary Checklist
+
+### ✅ ALWAYS:
+
+1. **Authenticate every server action and API route**
+   ```typescript
+   const { userId } = await auth();
+   if (!userId) throw new Error("Unauthorized");
+   ```
+
+2. **Filter by userId for all deck queries**
+   ```typescript
+   .where(eq(decksTable.userId, userId))
+   ```
+
+3. **Verify ownership before updates/deletes**
+   ```typescript
+   .where(
+     and(
+       eq(decksTable.id, deckId),
+       eq(decksTable.userId, userId)
+     )
+   )
+   ```
+
+4. **Verify deck ownership before card operations**
+   ```typescript
+   // Use JOIN to verify deck ownership
+   .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
+   .where(
+     and(
+       eq(cardsTable.id, cardId),
+       eq(decksTable.userId, userId)
+     )
+   )
+   ```
+
+5. **Use authenticated userId, never client-provided**
+   ```typescript
+   const { userId } = await auth(); // ✅
+   // NOT from function params or request body
+   ```
+
+6. **Return proper error messages**
+   ```typescript
+   throw new Error("Deck not found or access denied");
+   ```
+
+### ❌ NEVER:
+
+1. **Skip authentication checks**
+2. **Query data without userId filtering**
+3. **Perform card operations without deck ownership verification**
+4. **Trust client-provided user IDs**
+5. **Use optional authentication for data operations**
+6. **Return other users' data**
+7. **Allow operations on resources the user doesn't own**
+
+---
+
+## Testing Security
+
+When testing your application, verify:
+
+1. **Cannot access other users' decks by ID**
+2. **Cannot modify other users' decks**
+3. **Cannot delete other users' decks**
+4. **Cannot add cards to other users' decks**
+5. **Cannot modify cards in other users' decks**
+6. **Cannot delete cards from other users' decks**
+7. **Cannot list other users' data**
+
+---
+
+## Final Reminder
+
+**EVERY DATABASE OPERATION MUST VERIFY USER OWNERSHIP.**
+
+This is not optional. This is critical for data security in a multi-tenant application.
+

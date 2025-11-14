@@ -1,0 +1,1202 @@
+---
+alwaysApply: true
+---
+# Data Patterns & Architecture Rules
+
+## 🎯 Core Principles
+
+1. **Data Retrieval** → Server Components ONLY
+2. **Data Mutations** → Server Actions ONLY
+3. **Validation** → Zod Schemas ALWAYS
+4. **Type Safety** → TypeScript Types with Zod Inference
+
+---
+
+## 📖 Data Retrieval: Server Components Only
+
+### The Golden Rule
+
+**ALL database queries and data fetching MUST happen in Server Components. NEVER fetch data in Client Components.**
+
+### ✅ CORRECT: Server Component Data Fetching
+
+```typescript
+// app/decks/page.tsx
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+// Server Component (default in App Router)
+export default async function DecksPage() {
+  // Step 1: Authenticate
+  const { userId } = await auth();
+  
+  if (!userId) {
+    redirect("/sign-in");
+  }
+  
+  // Step 2: Fetch data directly in the component
+  const decks = await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId));
+  
+  // Step 3: Render with fetched data
+  return (
+    <div>
+      <h1>My Decks</h1>
+      {decks.map((deck) => (
+        <DeckCard key={deck.id} deck={deck} />
+      ))}
+    </div>
+  );
+}
+```
+
+### ✅ CORRECT: Extracting Data Logic into Separate Functions
+
+```typescript
+// lib/queries/decks.ts
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable, cardsTable } from "@/db/schema";
+import { eq, desc } from "drizzle-orm";
+
+export async function getUserDecks() {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  return await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId))
+    .orderBy(desc(decksTable.updatedAt));
+}
+
+export async function getDeckWithCards(deckId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const [deck] = await db
+    .select()
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId)
+      )
+    )
+    .limit(1);
+  
+  if (!deck) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  const cards = await db
+    .select()
+    .from(cardsTable)
+    .where(eq(cardsTable.deckId, deckId));
+  
+  return { deck, cards };
+}
+
+// app/decks/page.tsx
+import { getUserDecks } from "@/lib/queries/decks";
+
+export default async function DecksPage() {
+  const decks = await getUserDecks();
+  
+  return (
+    <div>
+      {decks.map((deck) => (
+        <DeckCard key={deck.id} deck={deck} />
+      ))}
+    </div>
+  );
+}
+```
+
+### ❌ FORBIDDEN: Client-Side Data Fetching
+
+```typescript
+// ❌ WRONG: Fetching in Client Component
+"use client";
+
+import { useEffect, useState } from "react";
+
+export default function DecksPage() {
+  const [decks, setDecks] = useState([]);
+  
+  useEffect(() => {
+    // WRONG: Never fetch data in Client Components
+    fetch("/api/decks")
+      .then((res) => res.json())
+      .then((data) => setDecks(data));
+  }, []);
+  
+  return <div>{/* ... */}</div>;
+}
+
+// ❌ WRONG: Creating API routes for simple data fetching
+// app/api/decks/route.ts
+export async function GET() {
+  // This is unnecessary - fetch in Server Component instead
+  const decks = await db.select().from(decksTable);
+  return NextResponse.json(decks);
+}
+```
+
+### When to Use Client Components
+
+Client Components should ONLY be used for:
+- Interactive UI elements (buttons, forms, modals)
+- State management (useState, useReducer)
+- Event handlers (onClick, onChange)
+- Browser APIs (localStorage, geolocation)
+- Real-time updates (websockets, polling)
+
+**Client Components receive data as props from Server Components.**
+
+### ✅ CORRECT: Server Component + Client Component Pattern
+
+```typescript
+// app/decks/page.tsx (Server Component)
+import { getUserDecks } from "@/lib/queries/decks";
+import { DeckList } from "@/components/deck-list";
+
+export default async function DecksPage() {
+  // Fetch in Server Component
+  const decks = await getUserDecks();
+  
+  // Pass data to Client Component as props
+  return <DeckList decks={decks} />;
+}
+
+// components/deck-list.tsx (Client Component)
+"use client";
+
+import { useState } from "react";
+import type { Deck } from "@/lib/types";
+
+interface DeckListProps {
+  decks: Deck[];
+}
+
+export function DeckList({ decks }: DeckListProps) {
+  const [searchTerm, setSearchTerm] = useState("");
+  
+  const filtered = decks.filter((deck) =>
+    deck.name.toLowerCase().includes(searchTerm.toLowerCase())
+  );
+  
+  return (
+    <div>
+      <input
+        type="text"
+        value={searchTerm}
+        onChange={(e) => setSearchTerm(e.target.value)}
+        placeholder="Search decks..."
+      />
+      {filtered.map((deck) => (
+        <DeckCard key={deck.id} deck={deck} />
+      ))}
+    </div>
+  );
+}
+```
+
+---
+
+## 🔄 Data Mutations: Server Actions Only
+
+### The Golden Rule
+
+**ALL database mutations (INSERT, UPDATE, DELETE) MUST happen in Server Actions. NEVER mutate data in API routes or Client Components.**
+
+### Server Action Requirements
+
+1. **Must use `"use server"` directive**
+2. **Must authenticate and verify ownership**
+3. **Must validate input with Zod**
+4. **Must revalidate affected paths**
+5. **Must return typed results**
+
+### ✅ CORRECT: Server Action Pattern
+
+```typescript
+// actions/deck-actions.ts
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+// Step 1: Define Zod schema for validation
+const createDeckSchema = z.object({
+  name: z.string().min(1, "Name is required").max(255, "Name too long"),
+  description: z.string().max(1000, "Description too long").optional(),
+});
+
+// Step 2: Infer TypeScript type from schema
+type CreateDeckInput = z.infer<typeof createDeckSchema>;
+
+// Step 3: Create server action
+export async function createDeck(input: CreateDeckInput) {
+  // Authenticate
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Validate input
+  const validated = createDeckSchema.parse(input);
+  
+  // Perform mutation
+  const [deck] = await db
+    .insert(decksTable)
+    .values({
+      userId,
+      name: validated.name,
+      description: validated.description || null,
+    })
+    .returning();
+  
+  // Revalidate affected paths
+  revalidatePath("/decks");
+  
+  return { success: true, deck };
+}
+
+// Update example
+const updateDeckSchema = z.object({
+  deckId: z.number().int().positive(),
+  name: z.string().min(1).max(255),
+  description: z.string().max(1000).optional(),
+});
+
+type UpdateDeckInput = z.infer<typeof updateDeckSchema>;
+
+export async function updateDeck(input: UpdateDeckInput) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const validated = updateDeckSchema.parse(input);
+  
+  const [updated] = await db
+    .update(decksTable)
+    .set({
+      name: validated.name,
+      description: validated.description || null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(decksTable.id, validated.deckId),
+        eq(decksTable.userId, userId)
+      )
+    )
+    .returning();
+  
+  if (!updated) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  revalidatePath("/decks");
+  revalidatePath(`/decks/${validated.deckId}`);
+  
+  return { success: true, deck: updated };
+}
+
+// Delete example
+const deleteDeckSchema = z.object({
+  deckId: z.number().int().positive(),
+});
+
+type DeleteDeckInput = z.infer<typeof deleteDeckSchema>;
+
+export async function deleteDeck(input: DeleteDeckInput) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const validated = deleteDeckSchema.parse(input);
+  
+  await db
+    .delete(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, validated.deckId),
+        eq(decksTable.userId, userId)
+      )
+    );
+  
+  revalidatePath("/decks");
+  
+  return { success: true };
+}
+```
+
+### Using Server Actions in Client Components
+
+```typescript
+// components/create-deck-form.tsx
+"use client";
+
+import { useState } from "react";
+import { createDeck } from "@/actions/deck-actions";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+
+export function CreateDeckForm() {
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsLoading(true);
+    setError(null);
+    
+    try {
+      // Call server action with typed input
+      const result = await createDeck({
+        name,
+        description: description || undefined,
+      });
+      
+      if (result.success) {
+        // Reset form
+        setName("");
+        setDescription("");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create deck");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+  
+  return (
+    <form onSubmit={handleSubmit}>
+      <Input
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        placeholder="Deck name"
+        required
+      />
+      <Textarea
+        value={description}
+        onChange={(e) => setDescription(e.target.value)}
+        placeholder="Description (optional)"
+      />
+      {error && <p className="text-red-500">{error}</p>}
+      <Button type="submit" disabled={isLoading}>
+        {isLoading ? "Creating..." : "Create Deck"}
+      </Button>
+    </form>
+  );
+}
+```
+
+### ❌ FORBIDDEN: API Routes for Mutations
+
+```typescript
+// ❌ WRONG: Using API routes for mutations
+// app/api/decks/route.ts
+export async function POST(request: Request) {
+  // WRONG: Use Server Actions instead
+  const body = await request.json();
+  // ...
+}
+
+// ❌ WRONG: Using FormData type
+export async function createDeck(formData: FormData) {
+  // WRONG: Don't use FormData type
+  const name = formData.get("name");
+  // ...
+}
+
+// ❌ WRONG: No validation
+export async function createDeck(input: { name: string }) {
+  // WRONG: Missing Zod validation
+  const [deck] = await db.insert(decksTable).values(input);
+  // ...
+}
+
+// ❌ WRONG: Validation but no type inference
+export async function createDeck(input: any) {
+  const schema = z.object({ name: z.string() });
+  const validated = schema.parse(input);
+  // WRONG: Input should be typed, not 'any'
+}
+```
+
+---
+
+## ✅ Zod Validation: Required for All Inputs
+
+### The Golden Rule
+
+**ALL data passed to Server Actions MUST be validated using Zod schemas. TypeScript types MUST be inferred from Zod schemas.**
+
+### Zod Schema Patterns
+
+#### Basic Schema Definition
+
+```typescript
+import { z } from "zod";
+
+// Define schema
+export const createDeckSchema = z.object({
+  name: z.string().min(1, "Name is required").max(255),
+  description: z.string().max(1000).optional(),
+});
+
+// Infer TypeScript type
+export type CreateDeckInput = z.infer<typeof createDeckSchema>;
+```
+
+#### Nested Objects
+
+```typescript
+export const createDeckWithCardsSchema = z.object({
+  name: z.string().min(1).max(255),
+  description: z.string().max(1000).optional(),
+  cards: z.array(
+    z.object({
+      front: z.string().min(1, "Front is required"),
+      back: z.string().min(1, "Back is required"),
+    })
+  ).min(1, "At least one card is required"),
+});
+
+export type CreateDeckWithCardsInput = z.infer<typeof createDeckWithCardsSchema>;
+```
+
+#### Custom Validation Rules
+
+```typescript
+export const updateCardSchema = z.object({
+  cardId: z.number().int().positive("Invalid card ID"),
+  front: z.string()
+    .min(1, "Front cannot be empty")
+    .max(5000, "Front is too long")
+    .refine(
+      (val) => val.trim().length > 0,
+      "Front cannot be only whitespace"
+    ),
+  back: z.string()
+    .min(1, "Back cannot be empty")
+    .max(5000, "Back is too long")
+    .refine(
+      (val) => val.trim().length > 0,
+      "Back cannot be only whitespace"
+    ),
+});
+
+export type UpdateCardInput = z.infer<typeof updateCardSchema>;
+```
+
+#### Conditional Validation
+
+```typescript
+export const deckFilterSchema = z.object({
+  searchTerm: z.string().optional(),
+  sortBy: z.enum(["name", "createdAt", "updatedAt"]).default("updatedAt"),
+  sortOrder: z.enum(["asc", "desc"]).default("desc"),
+  page: z.number().int().positive().default(1),
+  pageSize: z.number().int().positive().max(100).default(20),
+});
+
+export type DeckFilterInput = z.infer<typeof deckFilterSchema>;
+```
+
+#### Handling Optional Fields from Forms
+
+**Important:** Form inputs return empty strings (`""`) when empty, not `undefined`. Convert empty strings to `undefined` for optional Zod fields.
+
+```typescript
+// ❌ WRONG: Empty string fails optional validation
+const result = await createDeck({
+  name: "My Deck",
+  description: "", // Empty string - not ideal
+});
+
+// ✅ CORRECT: Convert empty strings to undefined
+const result = await createDeck({
+  name: "My Deck",
+  description: description || undefined, // Empty string becomes undefined
+});
+
+// ✅ CORRECT: Handle in component
+const handleSubmit = async (e: React.FormEvent) => {
+  e.preventDefault();
+  
+  const result = await createDeck({
+    name,
+    description: description.trim() || undefined, // Also trim whitespace
+  });
+};
+```
+
+**Alternative:** Use `.nullish()` or transform in schema if you prefer to accept empty strings:
+
+```typescript
+// Option 1: Transform empty strings to undefined in schema
+const schema = z.object({
+  name: z.string().min(1),
+  description: z.string()
+    .transform((val) => val.trim() || undefined)
+    .optional(),
+});
+
+// Option 2: Accept empty strings as null
+const schema = z.object({
+  name: z.string().min(1),
+  description: z.string().nullish(),
+});
+```
+
+### Validation in Server Actions
+
+```typescript
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { z } from "zod";
+
+const schema = z.object({
+  name: z.string().min(1).max(255),
+  description: z.string().max(1000).optional(),
+});
+
+type Input = z.infer<typeof schema>;
+
+export async function createDeck(input: Input) {
+  // Step 1: Authenticate
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  // Step 2: Validate (will throw ZodError if invalid)
+  const validated = schema.parse(input);
+  
+  // Step 3: Use validated data
+  const [deck] = await db
+    .insert(decksTable)
+    .values({
+      userId,
+      name: validated.name,
+      description: validated.description || null,
+    })
+    .returning();
+  
+  revalidatePath("/decks");
+  
+  return { success: true, deck };
+}
+```
+
+### Error Handling with Zod
+
+```typescript
+import { z, ZodError } from "zod";
+
+export async function createDeck(input: CreateDeckInput) {
+  try {
+    const { userId } = await auth();
+    
+    if (!userId) {
+      return { success: false, error: "Unauthorized" };
+    }
+    
+    const validated = createDeckSchema.parse(input);
+    
+    const [deck] = await db
+      .insert(decksTable)
+      .values({
+        userId,
+        name: validated.name,
+        description: validated.description || null,
+      })
+      .returning();
+    
+    revalidatePath("/decks");
+    
+    return { success: true, deck };
+  } catch (error) {
+    if (error instanceof ZodError) {
+      return {
+        success: false,
+        error: "Validation failed",
+        issues: error.errors,
+      };
+    }
+    
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Unknown error",
+    };
+  }
+}
+```
+
+### Using safeParse for Graceful Validation
+
+```typescript
+export async function createDeck(input: CreateDeckInput) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return { success: false, error: "Unauthorized" };
+  }
+  
+  // Use safeParse instead of parse for non-throwing validation
+  const result = createDeckSchema.safeParse(input);
+  
+  if (!result.success) {
+    return {
+      success: false,
+      error: "Validation failed",
+      issues: result.error.errors,
+    };
+  }
+  
+  const [deck] = await db
+    .insert(decksTable)
+    .values({
+      userId,
+      name: result.data.name,
+      description: result.data.description || null,
+    })
+    .returning();
+  
+  revalidatePath("/decks");
+  
+  return { success: true, deck };
+}
+```
+
+---
+
+## 📁 Recommended File Structure
+
+```
+app/
+  └── decks/
+      ├── page.tsx              # Server Component (data fetching)
+      ├── [id]/
+          └── page.tsx          # Server Component (data fetching)
+
+components/
+  ├── deck-list.tsx            # Client Component (interactivity)
+  ├── deck-card.tsx            # Can be Server Component (no state)
+  └── create-deck-form.tsx     # Client Component (form state)
+
+actions/
+  ├── deck-actions.ts          # Server Actions (mutations)
+  └── card-actions.ts          # Server Actions (mutations)
+
+lib/
+  ├── queries/
+  │   ├── decks.ts             # Server-side data fetching
+  │   └── cards.ts             # Server-side data fetching
+  ├── schemas/
+  │   ├── deck-schemas.ts      # Zod validation schemas
+  │   └── card-schemas.ts      # Zod validation schemas
+  └── types/
+      └── index.ts             # Shared TypeScript types
+```
+
+---
+
+## 📋 Complete Example: Deck CRUD
+
+### 1. Zod Schemas
+
+```typescript
+// lib/schemas/deck-schemas.ts
+import { z } from "zod";
+
+export const createDeckSchema = z.object({
+  name: z.string().min(1, "Name is required").max(255, "Name too long"),
+  description: z.string().max(1000, "Description too long").optional(),
+});
+
+export const updateDeckSchema = z.object({
+  deckId: z.number().int().positive(),
+  name: z.string().min(1, "Name is required").max(255, "Name too long"),
+  description: z.string().max(1000, "Description too long").optional(),
+});
+
+export const deleteDeckSchema = z.object({
+  deckId: z.number().int().positive(),
+});
+
+export type CreateDeckInput = z.infer<typeof createDeckSchema>;
+export type UpdateDeckInput = z.infer<typeof updateDeckSchema>;
+export type DeleteDeckInput = z.infer<typeof deleteDeckSchema>;
+```
+
+### 2. Data Queries
+
+```typescript
+// lib/queries/decks.ts
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable } from "@/db/schema";
+import { eq, and, desc } from "drizzle-orm";
+
+export async function getUserDecks() {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  return await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId))
+    .orderBy(desc(decksTable.updatedAt));
+}
+
+export async function getDeck(deckId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+  
+  const [deck] = await db
+    .select()
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId)
+      )
+    )
+    .limit(1);
+  
+  if (!deck) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  return deck;
+}
+```
+
+### 3. Server Actions
+
+```typescript
+// actions/deck-actions.ts
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import {
+  createDeckSchema,
+  updateDeckSchema,
+  deleteDeckSchema,
+  type CreateDeckInput,
+  type UpdateDeckInput,
+  type DeleteDeckInput,
+} from "@/lib/schemas/deck-schemas";
+
+export async function createDeck(input: CreateDeckInput) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return { success: false, error: "Unauthorized" };
+  }
+  
+  const result = createDeckSchema.safeParse(input);
+  
+  if (!result.success) {
+    return {
+      success: false,
+      error: "Validation failed",
+      issues: result.error.errors,
+    };
+  }
+  
+  try {
+    const [deck] = await db
+      .insert(decksTable)
+      .values({
+        userId,
+        name: result.data.name,
+        description: result.data.description || null,
+      })
+      .returning();
+    
+    revalidatePath("/decks");
+    
+    return { success: true, deck };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Failed to create deck",
+    };
+  }
+}
+
+export async function updateDeck(input: UpdateDeckInput) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return { success: false, error: "Unauthorized" };
+  }
+  
+  const result = updateDeckSchema.safeParse(input);
+  
+  if (!result.success) {
+    return {
+      success: false,
+      error: "Validation failed",
+      issues: result.error.errors,
+    };
+  }
+  
+  try {
+    const [updated] = await db
+      .update(decksTable)
+      .set({
+        name: result.data.name,
+        description: result.data.description || null,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(decksTable.id, result.data.deckId),
+          eq(decksTable.userId, userId)
+        )
+      )
+      .returning();
+    
+    if (!updated) {
+      return { success: false, error: "Deck not found or access denied" };
+    }
+    
+    revalidatePath("/decks");
+    revalidatePath(`/decks/${result.data.deckId}`);
+    
+    return { success: true, deck: updated };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Failed to update deck",
+    };
+  }
+}
+
+export async function deleteDeck(input: DeleteDeckInput) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return { success: false, error: "Unauthorized" };
+  }
+  
+  const result = deleteDeckSchema.safeParse(input);
+  
+  if (!result.success) {
+    return {
+      success: false,
+      error: "Validation failed",
+      issues: result.error.errors,
+    };
+  }
+  
+  try {
+    await db
+      .delete(decksTable)
+      .where(
+        and(
+          eq(decksTable.id, result.data.deckId),
+          eq(decksTable.userId, userId)
+        )
+      );
+    
+    revalidatePath("/decks");
+    
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Failed to delete deck",
+    };
+  }
+}
+```
+
+### 4. Server Component (Page)
+
+```typescript
+// app/decks/page.tsx
+import { getUserDecks } from "@/lib/queries/decks";
+import { DeckList } from "@/components/deck-list";
+import { CreateDeckButton } from "@/components/create-deck-button";
+
+export default async function DecksPage() {
+  // Fetch data in Server Component
+  const decks = await getUserDecks();
+  
+  return (
+    <div className="container mx-auto py-8">
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-3xl font-bold">My Decks</h1>
+        <CreateDeckButton />
+      </div>
+      
+      {/* Pass data to Client Component */}
+      <DeckList decks={decks} />
+    </div>
+  );
+}
+```
+
+### 5. Client Component (Interactivity)
+
+```typescript
+// components/create-deck-form.tsx
+"use client";
+
+import { useState } from "react";
+import { createDeck } from "@/actions/deck-actions";
+import type { CreateDeckInput } from "@/lib/schemas/deck-schemas";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+
+export function CreateDeckForm() {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsLoading(true);
+    setError(null);
+    
+    const input: CreateDeckInput = {
+      name,
+      description: description || undefined,
+    };
+    
+    const result = await createDeck(input);
+    
+    if (result.success) {
+      setName("");
+      setDescription("");
+      setOpen(false);
+    } else {
+      setError(result.error);
+    }
+    
+    setIsLoading(false);
+  };
+  
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button>Create Deck</Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Create New Deck</DialogTitle>
+        </DialogHeader>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Deck name"
+              required
+            />
+          </div>
+          <div>
+            <Textarea
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Description (optional)"
+            />
+          </div>
+          {error && (
+            <p className="text-sm text-red-500">{error}</p>
+          )}
+          <Button type="submit" disabled={isLoading} className="w-full">
+            {isLoading ? "Creating..." : "Create Deck"}
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+```
+
+---
+
+## ✅ Summary Checklist
+
+### Data Retrieval
+- ✅ Fetch data in Server Components
+- ✅ Use async/await directly in components
+- ✅ Extract complex queries to separate functions
+- ✅ Pass data to Client Components as props
+- ❌ Never fetch in Client Components
+- ❌ Never create API routes for simple queries
+- ❌ Never use useEffect for data fetching
+
+### Data Mutations
+- ✅ Use Server Actions with `"use server"`
+- ✅ Authenticate every action
+- ✅ Validate with Zod
+- ✅ Use typed inputs (inferred from Zod)
+- ✅ Call revalidatePath after mutations
+- ✅ Return structured results ({ success, data/error })
+- ❌ Never use FormData as the input type
+- ❌ Never use API routes for mutations
+- ❌ Never skip validation
+
+### Validation
+- ✅ Define Zod schemas for all inputs
+- ✅ Infer TypeScript types from schemas
+- ✅ Use descriptive error messages
+- ✅ Use safeParse for graceful error handling
+- ✅ Export types alongside schemas
+- ❌ Never use `any` type
+- ❌ Never skip validation
+- ❌ Never define types separately from schemas
+
+### File Organization
+- ✅ `lib/schemas/` for Zod schemas
+- ✅ `lib/queries/` for data fetching
+- ✅ `actions/` for Server Actions
+- ✅ `app/` for Server Components (pages)
+- ✅ `components/` for Client Components
+
+---
+
+## 🚫 Anti-Patterns to Avoid
+
+### ❌ Using API Routes for Everything
+
+```typescript
+// WRONG
+// app/api/decks/route.ts
+export async function GET() {
+  const decks = await db.select().from(decksTable);
+  return NextResponse.json(decks);
+}
+
+// CORRECT: Fetch in Server Component instead
+// app/decks/page.tsx
+export default async function DecksPage() {
+  const decks = await getUserDecks();
+  return <DeckList decks={decks} />;
+}
+```
+
+### ❌ Client-Side Data Fetching
+
+```typescript
+// WRONG
+"use client";
+export default function DecksPage() {
+  const [decks, setDecks] = useState([]);
+  
+  useEffect(() => {
+    fetch("/api/decks").then(/* ... */);
+  }, []);
+  
+  return <div>{/* ... */}</div>;
+}
+
+// CORRECT: Server Component
+export default async function DecksPage() {
+  const decks = await getUserDecks();
+  return <DeckList decks={decks} />;
+}
+```
+
+### ❌ Using FormData Type
+
+```typescript
+// WRONG
+export async function createDeck(formData: FormData) {
+  const name = formData.get("name") as string;
+  // ...
+}
+
+// CORRECT: Typed input with Zod
+const schema = z.object({ name: z.string() });
+type Input = z.infer<typeof schema>;
+
+export async function createDeck(input: Input) {
+  const validated = schema.parse(input);
+  // ...
+}
+```
+
+### ❌ No Validation
+
+```typescript
+// WRONG
+export async function createDeck(input: { name: string }) {
+  // Missing validation
+  await db.insert(decksTable).values(input);
+}
+
+// CORRECT: With Zod validation
+export async function createDeck(input: CreateDeckInput) {
+  const validated = createDeckSchema.parse(input);
+  await db.insert(decksTable).values(validated);
+}
+```
+
+---
+
+## 📚 Additional Resources
+
+- **Next.js Server Components**: https://nextjs.org/docs/app/building-your-application/rendering/server-components
+- **Next.js Server Actions**: https://nextjs.org/docs/app/building-your-application/data-fetching/server-actions-and-mutations
+- **Zod Documentation**: https://zod.dev/
+- **Drizzle ORM**: https://orm.drizzle.team/
+
+---
+
+**Remember: Server Components for reads, Server Actions for writes, Zod for validation. Always.**
+

@@ -1,0 +1,608 @@
+# Drizzle ORM Database Guidelines
+
+## Core Principles
+
+This project uses **Drizzle ORM** with **Neon PostgreSQL**. All database interactions MUST use Drizzle schema and queries.
+
+## Database Setup
+
+- **Database Client**: Neon Serverless PostgreSQL
+- **ORM**: Drizzle ORM
+- **Schema Location**: `db/schema.ts`
+- **Database Instance**: `lib/db.ts` exports the `db` instance
+- **Migration Tool**: Drizzle Kit
+
+## Schema Structure
+
+### Available Tables
+
+1. **decksTable** - User flashcard decks
+   - `id`: Auto-generated integer primary key
+   - `userId`: Clerk user ID (varchar 255)
+   - `name`: Deck name (varchar 255)
+   - `description`: Optional text description
+   - `createdAt`, `updatedAt`: Timestamps
+
+2. **cardsTable** - Flashcards within decks
+   - `id`: Auto-generated integer primary key
+   - `deckId`: Foreign key to decksTable (cascade delete)
+   - `front`: Question/prompt (text)
+   - `back`: Answer (text)
+   - `createdAt`, `updatedAt`: Timestamps
+
+## Import Requirements
+
+### Always Import These
+
+```typescript
+import { db } from "@/lib/db";
+import { decksTable, cardsTable } from "@/db/schema";
+```
+
+### Additional Drizzle Imports (as needed)
+
+```typescript
+// Query builders
+import { eq, and, or, desc, asc, sql } from "drizzle-orm";
+
+// For type inference
+import { InferSelectModel, InferInsertModel } from "drizzle-orm";
+```
+
+## CRUD Operations
+
+### ✅ CORRECT: Select Queries
+
+```typescript
+// Select all decks for a user
+const userDecks = await db
+  .select()
+  .from(decksTable)
+  .where(eq(decksTable.userId, userId));
+
+// Select a single deck with cards
+const deck = await db
+  .select()
+  .from(decksTable)
+  .where(eq(decksTable.id, deckId))
+  .limit(1);
+
+// Join decks with their cards
+const decksWithCards = await db
+  .select()
+  .from(decksTable)
+  .leftJoin(cardsTable, eq(cardsTable.deckId, decksTable.id))
+  .where(eq(decksTable.userId, userId));
+
+// Complex filtering
+const filteredDecks = await db
+  .select()
+  .from(decksTable)
+  .where(
+    and(
+      eq(decksTable.userId, userId),
+      sql`${decksTable.name} ILIKE ${'%' + searchTerm + '%'}`
+    )
+  )
+  .orderBy(desc(decksTable.updatedAt));
+```
+
+### ✅ CORRECT: Insert Operations
+
+```typescript
+// Insert a single deck
+const [newDeck] = await db
+  .insert(decksTable)
+  .values({
+    userId,
+    name: "My New Deck",
+    description: "Learning vocabulary",
+  })
+  .returning();
+
+// Insert multiple cards
+const newCards = await db
+  .insert(cardsTable)
+  .values([
+    { deckId, front: "Hello", back: "Hola" },
+    { deckId, front: "Goodbye", back: "Adiós" },
+  ])
+  .returning();
+
+// Insert with conditional logic
+const deckData = {
+  userId,
+  name,
+  ...(description && { description }), // Only include if provided
+};
+
+const [deck] = await db
+  .insert(decksTable)
+  .values(deckData)
+  .returning();
+```
+
+### ✅ CORRECT: Update Operations
+
+```typescript
+// Update a deck
+const [updatedDeck] = await db
+  .update(decksTable)
+  .set({
+    name: "Updated Name",
+    updatedAt: new Date(),
+  })
+  .where(
+    and(
+      eq(decksTable.id, deckId),
+      eq(decksTable.userId, userId) // Security: ensure user owns the deck
+    )
+  )
+  .returning();
+
+// Update multiple fields
+await db
+  .update(cardsTable)
+  .set({
+    front: newFront,
+    back: newBack,
+    updatedAt: new Date(),
+  })
+  .where(eq(cardsTable.id, cardId));
+```
+
+### ✅ CORRECT: Delete Operations
+
+```typescript
+// Delete a deck (cards cascade automatically)
+await db
+  .delete(decksTable)
+  .where(
+    and(
+      eq(decksTable.id, deckId),
+      eq(decksTable.userId, userId)
+    )
+  );
+
+// Delete specific cards
+await db
+  .delete(cardsTable)
+  .where(eq(cardsTable.deckId, deckId));
+
+// Delete with conditions
+await db
+  .delete(cardsTable)
+  .where(
+    and(
+      eq(cardsTable.deckId, deckId),
+      sql`${cardsTable.createdAt} < NOW() - INTERVAL '30 days'`
+    )
+  );
+```
+
+## Type Safety
+
+### Use Drizzle's Type Inference
+
+```typescript
+// Infer types from schema
+type Deck = InferSelectModel<typeof decksTable>;
+type NewDeck = InferInsertModel<typeof decksTable>;
+type Card = InferSelectModel<typeof cardsTable>;
+type NewCard = InferInsertModel<typeof cardsTable>;
+
+// Use in functions
+async function createDeck(data: NewDeck): Promise<Deck> {
+  const [deck] = await db
+    .insert(decksTable)
+    .values(data)
+    .returning();
+  return deck;
+}
+
+// Partial updates
+async function updateDeck(
+  deckId: number,
+  data: Partial<Omit<NewDeck, 'userId'>>
+): Promise<Deck | undefined> {
+  const [updated] = await db
+    .update(decksTable)
+    .set({ ...data, updatedAt: new Date() })
+    .where(eq(decksTable.id, deckId))
+    .returning();
+  return updated;
+}
+```
+
+## Transactions
+
+### Use Transactions for Multi-Step Operations
+
+```typescript
+import { db } from "@/lib/db";
+
+// Example: Create deck and initial cards atomically
+const result = await db.transaction(async (tx) => {
+  // Insert deck
+  const [deck] = await tx
+    .insert(decksTable)
+    .values({
+      userId,
+      name: "Spanish Basics",
+    })
+    .returning();
+
+  // Insert cards
+  const cards = await tx
+    .insert(cardsTable)
+    .values([
+      { deckId: deck.id, front: "Hello", back: "Hola" },
+      { deckId: deck.id, front: "Goodbye", back: "Adiós" },
+    ])
+    .returning();
+
+  return { deck, cards };
+});
+
+// Example: Update with validation
+await db.transaction(async (tx) => {
+  const [deck] = await tx
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.id, deckId))
+    .limit(1);
+
+  if (!deck) throw new Error("Deck not found");
+
+  await tx
+    .update(decksTable)
+    .set({ name: newName })
+    .where(eq(decksTable.id, deckId));
+});
+```
+
+## Security Best Practices
+
+### Always Verify User Ownership
+
+```typescript
+// ✅ CORRECT: Verify user owns the resource
+async function getUserDeck(userId: string, deckId: number) {
+  const [deck] = await db
+    .select()
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId) // Critical security check
+      )
+    )
+    .limit(1);
+  
+  if (!deck) {
+    throw new Error("Deck not found or access denied");
+  }
+  
+  return deck;
+}
+
+// ❌ WRONG: No user verification
+async function getDeckInsecure(deckId: number) {
+  return await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.id, deckId));
+  // Security issue: any user can access any deck!
+}
+```
+
+### Use Prepared Statements for Repeated Queries
+
+```typescript
+import { placeholder } from "drizzle-orm";
+
+const getUserDecksQuery = db
+  .select()
+  .from(decksTable)
+  .where(eq(decksTable.userId, placeholder("userId")))
+  .prepare("get_user_decks");
+
+// Use it
+const decks = await getUserDecksQuery.execute({ userId });
+```
+
+## Server Actions Pattern (Next.js)
+
+```typescript
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable, cardsTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+
+export async function createDeck(formData: FormData) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+
+  const name = formData.get("name") as string;
+  const description = formData.get("description") as string | null;
+
+  const [deck] = await db
+    .insert(decksTable)
+    .values({
+      userId,
+      name,
+      description,
+    })
+    .returning();
+
+  revalidatePath("/decks");
+  return deck;
+}
+
+export async function deleteDeck(deckId: number) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    throw new Error("Unauthorized");
+  }
+
+  await db
+    .delete(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId)
+      )
+    );
+
+  revalidatePath("/decks");
+}
+```
+
+## API Route Pattern
+
+```typescript
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/lib/db";
+import { decksTable, cardsTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { NextResponse } from "next/server";
+
+export async function GET(request: Request) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const decks = await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId))
+    .orderBy(desc(decksTable.updatedAt));
+
+  return NextResponse.json({ decks });
+}
+
+export async function POST(request: Request) {
+  const { userId } = await auth();
+  
+  if (!userId) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const body = await request.json();
+  const { name, description } = body;
+
+  const [deck] = await db
+    .insert(decksTable)
+    .values({ userId, name, description })
+    .returning();
+
+  return NextResponse.json({ deck }, { status: 201 });
+}
+```
+
+## Query Optimization
+
+### Use Specific Selects
+
+```typescript
+// ✅ CORRECT: Select only needed fields
+const deckNames = await db
+  .select({
+    id: decksTable.id,
+    name: decksTable.name,
+  })
+  .from(decksTable)
+  .where(eq(decksTable.userId, userId));
+
+// ❌ AVOID: Selecting all when not needed
+const allDecks = await db
+  .select()
+  .from(decksTable); // Gets all fields for all users!
+```
+
+### Use Aggregations
+
+```typescript
+import { count, sql } from "drizzle-orm";
+
+// Count cards in a deck
+const [result] = await db
+  .select({ count: count() })
+  .from(cardsTable)
+  .where(eq(cardsTable.deckId, deckId));
+
+// Decks with card counts
+const decksWithCounts = await db
+  .select({
+    id: decksTable.id,
+    name: decksTable.name,
+    cardCount: count(cardsTable.id),
+  })
+  .from(decksTable)
+  .leftJoin(cardsTable, eq(cardsTable.deckId, decksTable.id))
+  .where(eq(decksTable.userId, userId))
+  .groupBy(decksTable.id);
+```
+
+## Forbidden Practices
+
+### ❌ DO NOT:
+
+1. **Write raw SQL queries without Drizzle**
+   ```typescript
+   // WRONG
+   const result = await sql`SELECT * FROM decks WHERE user_id = ${userId}`;
+   ```
+
+2. **Use different table names**
+   ```typescript
+   // WRONG
+   const decks = await db.select().from("decks"); // Use decksTable instead
+   ```
+
+3. **Skip user authorization checks**
+   ```typescript
+   // WRONG - Security vulnerability
+   await db.delete(decksTable).where(eq(decksTable.id, deckId));
+   ```
+
+4. **Forget to handle timestamps**
+   ```typescript
+   // WRONG - updatedAt not updated
+   await db.update(decksTable).set({ name: newName });
+   
+   // CORRECT
+   await db.update(decksTable).set({ 
+     name: newName, 
+     updatedAt: new Date() 
+   });
+   ```
+
+5. **Use string concatenation for queries**
+   ```typescript
+   // WRONG - SQL injection risk
+   sql`SELECT * FROM decks WHERE name = '${name}'`;
+   
+   // CORRECT - Use parameterized queries
+   db.select().from(decksTable).where(eq(decksTable.name, name));
+   ```
+
+### ✅ DO:
+
+1. Always import from schema: `import { decksTable, cardsTable } from "@/db/schema"`
+2. Always verify user ownership before operations
+3. Use transactions for multi-step operations
+4. Use type inference: `InferSelectModel`, `InferInsertModel`
+5. Always update `updatedAt` timestamps on modifications
+6. Use `.returning()` to get inserted/updated data
+7. Use Drizzle's query builder methods
+8. Handle errors appropriately
+
+## Database Migrations
+
+### Creating Migrations
+
+```bash
+# Generate migration after schema changes
+npm run db:generate
+
+# Apply migrations
+npm run db:migrate
+```
+
+### Migration Workflow
+
+1. Modify `db/schema.ts`
+2. Run `npm run db:generate` to create migration SQL
+3. Review the generated migration in `drizzle/` folder
+4. Run `npm run db:migrate` to apply changes
+5. Never edit migration files manually
+
+## Common Patterns
+
+### Pagination
+
+```typescript
+const PAGE_SIZE = 20;
+
+async function getDecks(userId: string, page: number = 1) {
+  const offset = (page - 1) * PAGE_SIZE;
+  
+  const decks = await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId))
+    .orderBy(desc(decksTable.updatedAt))
+    .limit(PAGE_SIZE)
+    .offset(offset);
+  
+  return decks;
+}
+```
+
+### Search
+
+```typescript
+async function searchDecks(userId: string, searchTerm: string) {
+  return await db
+    .select()
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.userId, userId),
+        or(
+          sql`${decksTable.name} ILIKE ${'%' + searchTerm + '%'}`,
+          sql`${decksTable.description} ILIKE ${'%' + searchTerm + '%'}`
+        )
+      )
+    );
+}
+```
+
+### Existence Check
+
+```typescript
+async function deckExists(deckId: number, userId: string): Promise<boolean> {
+  const [result] = await db
+    .select({ id: decksTable.id })
+    .from(decksTable)
+    .where(
+      and(
+        eq(decksTable.id, deckId),
+        eq(decksTable.userId, userId)
+      )
+    )
+    .limit(1);
+  
+  return !!result;
+}
+```
+
+## Resources
+
+- **Drizzle ORM Docs**: https://orm.drizzle.team/docs/overview
+- **Neon Documentation**: https://neon.tech/docs
+- **Drizzle Kit (Migrations)**: https://orm.drizzle.team/kit-docs/overview
+
+## Summary
+
+- ✅ Always use Drizzle ORM query builder
+- ✅ Import schema from `@/db/schema`
+- ✅ Import db instance from `@/lib/db`
+- ✅ Verify user ownership for all operations
+- ✅ Use transactions for multi-step operations
+- ✅ Leverage TypeScript types from schema
+- ✅ Update timestamps on modifications
+- ❌ Never write raw SQL without Drizzle
+- ❌ Never skip authorization checks
+- ❌ Never use string concatenation in queries
+
