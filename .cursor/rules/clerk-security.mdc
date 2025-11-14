@@ -33,9 +33,15 @@ export default clerkMiddleware();
 
 ```typescript
 import { auth, currentUser } from "@clerk/nextjs/server";
+import { redirect } from "next/navigation";
 
 // Get userId only (recommended for database queries)
 const { userId } = await auth();
+
+// If accessing a protected page, redirect to homepage if not authenticated
+if (!userId) {
+  redirect("/");
+}
 
 // Get full user object (when you need user details)
 const user = await currentUser();
@@ -82,12 +88,22 @@ export async function GET(request: Request) {
 "use client";
 
 import { useUser } from "@clerk/nextjs";
+import { useRouter } from "next/navigation";
+import { useEffect } from "react";
 
 export function MyComponent() {
   const { user, isLoaded, isSignedIn } = useUser();
+  const router = useRouter();
+  
+  useEffect(() => {
+    // Redirect to homepage if not signed in (for protected client components)
+    if (isLoaded && !isSignedIn) {
+      router.push("/");
+    }
+  }, [isLoaded, isSignedIn, router]);
   
   if (!isLoaded) return <div>Loading...</div>;
-  if (!isSignedIn) return <div>Please sign in</div>;
+  if (!isSignedIn) return null; // Will redirect via useEffect
   
   return <div>Hello {user.firstName}</div>;
 }
@@ -119,6 +135,150 @@ import {
   <UserButton afterSignOutUrl="/" />
 </SignedIn>
 ```
+
+### Protecting Pages
+
+**IMPORTANT: This app does not have dedicated sign-in/sign-up pages. All authentication happens via modal dialogs on the homepage.**
+
+**When users try to access protected pages without authentication, redirect them to the homepage (`/`) where the sign-in/sign-up buttons are available.**
+
+**In Server Components (Recommended Approach):**
+
+```typescript
+import { auth } from "@clerk/nextjs/server";
+import { redirect } from "next/navigation";
+
+export default async function ProtectedPage() {
+  const { userId } = await auth();
+  
+  // Redirect to homepage if not authenticated
+  if (!userId) {
+    redirect("/");
+  }
+  
+  // User is authenticated, show protected content
+  return (
+    <div>
+      <h1>Protected Content</h1>
+      {/* Your protected page content */}
+    </div>
+  );
+}
+```
+
+**In Client Components (When Necessary):**
+
+```typescript
+"use client";
+
+import { useUser } from "@clerk/nextjs";
+import { useRouter } from "next/navigation";
+import { useEffect } from "react";
+
+export default function ProtectedClientPage() {
+  const { isLoaded, isSignedIn } = useUser();
+  const router = useRouter();
+  
+  useEffect(() => {
+    // Redirect to homepage if not authenticated
+    if (isLoaded && !isSignedIn) {
+      router.push("/");
+    }
+  }, [isLoaded, isSignedIn, router]);
+  
+  // Show loading state while checking auth
+  if (!isLoaded) {
+    return <div>Loading...</div>;
+  }
+  
+  // Don't show content while redirecting
+  if (!isSignedIn) {
+    return null;
+  }
+  
+  // User is authenticated, show protected content
+  return (
+    <div>
+      <h1>Protected Content</h1>
+      {/* Your protected page content */}
+    </div>
+  );
+}
+```
+
+**In Middleware (Global Protection):**
+
+**Approach 1: Public Routes (Recommended)**
+
+Define which routes are public; everything else requires authentication:
+
+```typescript
+import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+import { NextResponse } from "next/server";
+
+// Define public routes (everything else requires authentication)
+const isPublicRoute = createRouteMatcher([
+  "/",
+]);
+
+export default clerkMiddleware(async (auth, request) => {
+  // If route is not public and user is not authenticated, redirect to homepage
+  if (!isPublicRoute(request) && !(await auth()).userId) {
+    const homeUrl = new URL("/", request.url);
+    return NextResponse.redirect(homeUrl);
+  }
+});
+
+export const config = {
+  matcher: [
+    // Skip Next.js internals and static files
+    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    // Always run for API routes
+    "/(api|trpc)(.*)",
+  ],
+};
+```
+
+**Approach 2: Protected Routes (Alternative)**
+
+Define which routes need protection; everything else is public:
+
+```typescript
+import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+import { NextResponse } from "next/server";
+
+// Define protected routes (everything else is public)
+const isProtectedRoute = createRouteMatcher([
+  "/dashboard(.*)",
+  "/decks(.*)",
+  "/study(.*)",
+]);
+
+export default clerkMiddleware(async (auth, request) => {
+  // If route is protected and user is not authenticated, redirect to homepage
+  if (isProtectedRoute(request) && !(await auth()).userId) {
+    const homeUrl = new URL("/", request.url);
+    return NextResponse.redirect(homeUrl);
+  }
+});
+
+export const config = {
+  matcher: [
+    // Skip Next.js internals and static files
+    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    // Always run for API routes
+    "/(api|trpc)(.*)",
+  ],
+};
+```
+
+**Important Notes:**
+- **DO NOT use `auth.protect()`** - it redirects to Clerk's hosted sign-in page
+- **Always use `await auth()`** for async access to auth state
+- **Always redirect to `"/"` (homepage)** where modal sign-in buttons are available
+- Choose approach based on your app structure:
+  - Use **Approach 1** if most routes require authentication (only homepage is public)
+  - Use **Approach 2** if most routes are public (only specific sections require authentication)
 
 ---
 

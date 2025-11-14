@@ -1,6 +1,17 @@
-import { clerkMiddleware } from "@clerk/nextjs/server";
+import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+import { NextResponse } from "next/server";
 
-export default clerkMiddleware();
+const isPublicRoute = createRouteMatcher([
+  "/",
+]);
+
+export default clerkMiddleware(async (auth, request) => {
+  // If route is protected and user is not authenticated, redirect to homepage
+  if (!isPublicRoute(request) && !(await auth()).userId) {
+    const homeUrl = new URL("/", request.url);
+    return NextResponse.redirect(homeUrl);
+  }
+});
 
 export const config = {
   matcher: [

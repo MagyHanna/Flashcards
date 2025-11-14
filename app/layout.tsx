@@ -48,12 +48,12 @@ export default function RootLayout({
             <h1 className="text-xl font-semibold">Flashcards</h1>
             <div className="flex items-center gap-4">
               <SignedOut>
-                <SignInButton mode="modal">
+                <SignInButton mode="modal" forceRedirectUrl="/dashboard">
                   <Button variant="default" size="default">
                     Sign In
                   </Button>
                 </SignInButton>
-                <SignUpButton mode="modal">
+                <SignUpButton mode="modal" forceRedirectUrl="/dashboard">
                   <Button variant="secondary" size="default">
                     Sign Up
                   </Button>
