@@ -141,9 +141,12 @@ export async function deleteCardInDb(cardId: number) {
     throw new Error("Unauthorized");
   }
 
-  // Step 1: Verify user owns the deck via JOIN
+  // Step 1: Verify user owns the deck via JOIN and get deckId
   const [result] = await db
-    .select({ cardId: cardsTable.id })
+    .select({ 
+      cardId: cardsTable.id,
+      deckId: cardsTable.deckId 
+    })
     .from(cardsTable)
     .innerJoin(decksTable, eq(cardsTable.deckId, decksTable.id))
     .where(and(eq(cardsTable.id, cardId), eq(decksTable.userId, userId)))
@@ -155,5 +158,8 @@ export async function deleteCardInDb(cardId: number) {
 
   // Step 2: Delete the card
   await db.delete(cardsTable).where(eq(cardsTable.id, cardId));
+  
+  // Return deckId for revalidation
+  return { deckId: result.deckId };
 }
 

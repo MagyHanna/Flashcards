@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { getUserDecksWithCardCounts } from "@/db/queries/decks";
 import { redirect } from "next/navigation";
 import { DeckCard } from "@/components/deck-card";
+import { CreateDeckDialog } from "@/components/create-deck-dialog";
 
 export default async function DashboardPage() {
   // Get authenticated user
@@ -27,7 +28,9 @@ export default async function DashboardPage() {
           </p>
         </div>
         <div className="flex items-center gap-4">
-          <Button size="lg">Create Deck</Button>
+          <CreateDeckDialog>
+            <Button size="lg">Create Deck</Button>
+          </CreateDeckDialog>
           <UserButton afterSignOutUrl="/" />
         </div>
       </div>
